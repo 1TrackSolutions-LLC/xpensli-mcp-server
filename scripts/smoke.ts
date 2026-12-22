@@ -9,15 +9,18 @@
  *   VERCEL_BYPASS_SECRET=…            # only needed for protected preview deploys
  *   npm run smoke
  *
- * XPENSLI_ACCOUNT_ID is OPTIONAL and deliberately absent above — the default
- * path is wallet-only, and that is the one worth smoke-testing. Set it to
- * exercise the linked flow instead.
+ * Categorize mode (free calls, then a paid one):
+ *   npm run smoke -- categorize /absolute/path/to/receipt.jpg
+ * calls categorize until one settles a payment (at most SMOKE_MAX_CALLS, default
+ * 7), printing for each call whether it was free or paid. With no wallet set it
+ * stops at the first 402 and prints the "free calls used up" message.
  *
  * This is a dev utility, not shipped in the published package.
  */
 import { loadConfig } from "../src/config.js";
 import { buildPayFetch, unconfiguredPayFetch } from "../src/payment.js";
 import { createClient, type FetchLike } from "../src/client.js";
+import { resolveImage } from "../src/tools.js";
 
 const BYPASS = process.env.VERCEL_BYPASS_SECRET;
 
@@ -53,13 +56,27 @@ async function main(): Promise<void> {
     accountId: config.accountId,
     plainFetch: ((input, init) => baseFetch(input as string, init)) as FetchLike,
     payFetch,
+    hasWallet: Boolean(config.privateKey),
   });
 
-  console.error(
-    config.accountId
-      ? "\n[smoke] mode: LINKED (account_id set)"
-      : "\n[smoke] mode: WALLET-ONLY — the wallet is its own tenant, no setup involved",
-  );
+  const [mode, imagePath] = process.argv.slice(2);
+  if (mode === "categorize") {
+    if (!imagePath) throw new Error("usage: npm run smoke -- categorize /absolute/path/to/receipt.jpg");
+    const image = await resolveImage({ image_path: imagePath });
+    const max = Number(process.env.SMOKE_MAX_CALLS ?? "7");
+    for (let i = 1; i <= max; i++) {
+      console.error(`\n[smoke] categorize call ${i}…`);
+      const r = await client.categorize(image);
+      console.error(`[smoke] ${r.settlementTx ? `PAID, settlementTx ${r.settlementTx}` : "free (no settlement)"}`);
+      console.log(JSON.stringify(r.data, null, 2));
+      if (r.settlementTx) {
+        console.error("\n[smoke] ✓ free call(s) then a paid call succeeded.");
+        return;
+      }
+    }
+    console.error(`\n[smoke] ${max} calls, none paid — raise SMOKE_MAX_CALLS to reach a paid call.`);
+    return;
+  }
 
   console.error("\n[smoke] calling xpensli_query_expenses (paid)…");
   const r = await client.query({ query: "How much did I spend on meals this year?" });

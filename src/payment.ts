@@ -21,7 +21,7 @@ export async function buildPayFetch(
 ): Promise<FetchLike> {
   if (!config.privateKey) {
     throw new Error(
-      "XPENSLI_WALLET_PRIVATE_KEY is not set — it is required to pay for this tool. Add a funded wallet key to the server config.",
+      "XPENSLI_WALLET_PRIVATE_KEY is not set — it is required to pay for this tool.",
     );
   }
   const signer = await createSigner(config.network, config.privateKey);
@@ -34,7 +34,7 @@ export async function buildPayFetch(
 export function unconfiguredPayFetch(): FetchLike {
   return async () => {
     throw new Error(
-      "XPENSLI_WALLET_PRIVATE_KEY is not set — this tool costs USDC and needs a funded wallet. Add the key to the server config to enable paid tools.",
+      "XPENSLI_WALLET_PRIVATE_KEY is not set — this tool costs USDC and needs a wallet. Set it in this MCP server's environment to the private key of a dedicated wallet that holds only a small USDC balance on Base, then restart the server. (xpensli_categorize_receipt works without a wallet for a few free calls a day.)",
     );
   };
 }

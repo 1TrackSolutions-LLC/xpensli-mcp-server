@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createClient, XpensliApiError, type FetchLike } from "./client.js";
+import { createClient, FreeCallsExhaustedError, XpensliApiError, type FetchLike } from "./client.js";
 
 interface Recorded {
   url: string;
@@ -32,6 +32,7 @@ function build(opts: {
   accountId?: string | null;
   pay?: () => Response;
   plain?: () => Response;
+  hasWallet?: boolean;
 }) {
   const pay = stubFetch(opts.pay ?? (() => json({ ok: true })));
   const plain = stubFetch(opts.plain ?? (() => json({ ok: true })));
@@ -40,24 +41,69 @@ function build(opts: {
     accountId: opts.accountId === undefined ? "acc_1" : opts.accountId,
     plainFetch: plain.fetch,
     payFetch: pay.fetch,
+    hasWallet: opts.hasWallet ?? true,
   });
   return { client, pay, plain };
 }
 
-test("provision uses plainFetch (free) and maps args to snake_case body", async () => {
+test("the client has no provision method", () => {
+  const { client } = build({});
+  assert.equal("provision" in client, false);
+});
+
+test("categorize WITHOUT a wallet goes out unpaid and returns the free result", async () => {
   const { client, plain, pay } = build({
-    plain: () => json({ account_id: "acc_new", setup_url: "https://x/setup" }),
+    hasWallet: false,
+    plain: () => json({ vendor: "Cafe", amount_cents: 1234 }),
   });
-  const r = await client.provision({ userEmail: "a@b.com", agentId: "bot", scopes: ["read"] });
-  assert.equal(plain.calls.length, 1);
-  assert.equal(pay.calls.length, 0, "provision must not pay");
-  assert.equal(plain.calls[0].url, `${BASE}/api/agent/v1/provision`);
-  assert.deepEqual(JSON.parse(plain.calls[0].init!.body as string), {
-    user_email: "a@b.com",
-    agent_id: "bot",
-    scopes: ["read"],
+  const r = await client.categorize({ imageBase64: "QkFTRTY0" });
+  assert.equal(plain.calls.length, 1, "categorize must be sent unpaid");
+  assert.equal(pay.calls.length, 0, "no payer is involved without a wallet");
+  assert.equal(plain.calls[0].url, `${BASE}/api/agent/v1/categorize`);
+  const headers = new Headers(plain.calls[0].init!.headers);
+  assert.equal(headers.get("x-payment"), null);
+  assert.deepEqual(r.data, { vendor: "Cafe", amount_cents: 1234 });
+  assert.equal(r.settlementTx, null);
+});
+
+test("categorize WITHOUT a wallet maps a 402 to the free-calls-used-up message", async () => {
+  const { client } = build({
+    hasWallet: false,
+    plain: () => json({ x402Version: 1, accepts: [], error: "X-PAYMENT header is required" }, 402),
   });
-  assert.equal((r.data as { account_id: string }).account_id, "acc_new");
+  await assert.rejects(
+    () => client.categorize({ imageBase64: "QkFTRTY0" }),
+    (err: unknown) => {
+      assert.ok(err instanceof FreeCallsExhaustedError);
+      assert.match(err.message, /free .*calls are used up/i);
+      assert.match(err.message, /XPENSLI_WALLET_PRIVATE_KEY/);
+      assert.match(err.message, /dedicated wallet/i);
+      assert.match(err.message, /small USDC balance/i);
+      return true;
+    },
+  );
+});
+
+test("categorize WITHOUT a wallet passes other errors through unchanged", async () => {
+  const { client } = build({ hasWallet: false, plain: () => json({ error: "invalid_request" }, 400) });
+  await assert.rejects(
+    () => client.categorize({ imageBase64: "QkFTRTY0" }),
+    (err: unknown) => err instanceof XpensliApiError && err.status === 400,
+  );
+});
+
+test("paid tools WITHOUT a wallet still go to the payer (which explains the missing key)", async () => {
+  const { client, plain, pay } = build({ hasWallet: false, accountId: null });
+  await client.query({ query: "x" });
+  assert.equal(pay.calls.length, 1);
+  assert.equal(plain.calls.length, 0);
+});
+
+test("categorize WITH a wallet uses the x402 payer", async () => {
+  const { client, plain, pay } = build({ hasWallet: true });
+  await client.categorize({ imageBase64: "QkFTRTY0" });
+  assert.equal(pay.calls.length, 1);
+  assert.equal(plain.calls.length, 0);
 });
 
 test("query uses payFetch with account_id + query in the body", async () => {
