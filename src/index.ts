@@ -6,19 +6,19 @@
  * (x402) for each paid tool call. Configure it via environment variables; see
  * the README for Claude Desktop and Cursor config blocks.
  */
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config.js";
 import { buildPayFetch, unconfiguredPayFetch } from "./payment.js";
 import { createClient, type FetchLike } from "./client.js";
-import { registerTools } from "./tools.js";
+import { createServer } from "./server.js";
+import { VERSION } from "./version.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
 
   // Build the x402 payer up front when a wallet is configured (createSigner is
-  // local, no network). Without a key, paid tools fail with a clear message but
-  // the free provision tool still works.
+  // local, no network). Without a key, paid tools fail with a clear message and
+  // categorize goes out unpaid, so its free daily calls still work.
   const payFetch: FetchLike = config.privateKey
     ? await buildPayFetch(config)
     : unconfiguredPayFetch();
@@ -28,15 +28,14 @@ async function main(): Promise<void> {
     accountId: config.accountId,
     plainFetch: ((input, init) => fetch(input, init)) as FetchLike,
     payFetch,
+    hasWallet: Boolean(config.privateKey),
   });
 
-  const server = new McpServer({ name: "xpensli", version: "0.1.0" });
-  registerTools(server, client);
-
+  const server = createServer(client);
   await server.connect(new StdioServerTransport());
   // stdout is the JSON-RPC channel — all human logging must go to stderr.
   console.error(
-    `xpensli MCP server ready — network=${config.network}, baseUrl=${config.baseUrl}, account=${config.accountId ?? "unset"}, wallet=${config.privateKey ? "configured" : "MISSING (paid tools disabled)"}.`,
+    `xpensli MCP server ${VERSION} ready — network=${config.network}, baseUrl=${config.baseUrl}, wallet=${config.privateKey ? "configured" : "not set (free categorize calls only)"}.`,
   );
 }
 

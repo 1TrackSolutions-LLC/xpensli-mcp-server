@@ -1,9 +1,10 @@
 /**
- * Registers the six xpensli tools on an MCP server. Result/error formatting and
+ * Registers the xpensli tools on an MCP server. Result/error formatting and
  * image resolution are factored into exported helpers so they can be unit-tested
  * without spinning up the MCP transport.
  */
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -27,10 +28,9 @@ export function formatError(err: unknown): CallToolResult {
           {
             type: "text",
             text:
-              `This agent account isn't linked to an xpensli user yet. Ask the user to finish ` +
-              `Gmail authorization here, then retry:\n${err.setupUrl}\n\n` +
-              `(You only need this because an account_id is configured. Removing XPENSLI_ACCOUNT_ID ` +
-              `bills the wallet's own tenant instead, which needs no setup.)`,
+              `The configured XPENSLI_ACCOUNT_ID needs setup before it can be used. Open this link, then retry:\n` +
+              `${err.setupUrl}\n\n` +
+              `(Unset XPENSLI_ACCOUNT_ID to use the paying wallet's own account, which needs no setup.)`,
           },
         ],
         isError: true,
@@ -72,10 +72,93 @@ export function formatError(err: unknown): CallToolResult {
   };
 }
 
+/** Largest image the agent API accepts (decoded bytes). */
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
 /**
- * Resolve a process-receipt image argument into the payload the API expects.
- * Exactly one of image_path (read from local disk, base64-encoded) or image_url
- * (a public URL the server fetches) must be provided.
+ * The image type from the file's first bytes, or null. The extension is never
+ * trusted: an agent can be talked into passing any path, so only bytes that
+ * really are an image are ever uploaded.
+ */
+export function sniffImageType(head: Uint8Array): "jpeg" | "png" | "webp" | "gif" | null {
+  const at = (offset: number, bytes: number[]) =>
+    head.length >= offset + bytes.length && bytes.every((b, i) => head[offset + i] === b);
+  const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
+  if (at(0, [0xff, 0xd8, 0xff])) return "jpeg";
+  if (at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
+  if (at(0, ascii("RIFF")) && at(8, ascii("WEBP"))) return "webp";
+  if (at(0, ascii("GIF87a")) || at(0, ascii("GIF89a"))) return "gif";
+  return null;
+}
+
+const MB = (n: number) => `${(n / (1024 * 1024)).toFixed(1)} MB`;
+
+/**
+ * Read a local receipt image, refusing anything that is not a regular file of
+ * at most MAX_IMAGE_BYTES whose bytes are JPEG, PNG, WebP or GIF. Nothing is
+ * sent when it refuses.
+ *
+ * Symlinks are followed, but the target is held to the same rules. The checks
+ * run on the opened descriptor (fstat), so the file cannot be swapped between
+ * the check and the read. The pre-open stat keeps a FIFO or device from being
+ * opened at all (opening a FIFO blocks).
+ */
+async function readImageFile(path: string): Promise<Buffer> {
+  let pre;
+  try {
+    pre = await stat(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new Error(`Cannot read image_path ${JSON.stringify(path)}: ${code ?? String(err)}. Nothing was sent.`);
+  }
+  if (!pre.isFile()) {
+    throw new Error(`image_path ${JSON.stringify(path)} is not a regular file. Nothing was sent.`);
+  }
+  if (pre.size > MAX_IMAGE_BYTES) {
+    throw new Error(
+      `image_path is ${MB(pre.size)}; the limit is ${MB(MAX_IMAGE_BYTES)}. Nothing was sent. Resize or compress the image first.`,
+    );
+  }
+
+  const fh = await open(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error(`image_path ${JSON.stringify(path)} is not a regular file. Nothing was sent.`);
+    }
+    if (st.size > MAX_IMAGE_BYTES) {
+      throw new Error(
+        `image_path is ${MB(st.size)}; the limit is ${MB(MAX_IMAGE_BYTES)}. Nothing was sent. Resize or compress the image first.`,
+      );
+    }
+    // Read at most one byte past the limit, in case the file grew after fstat.
+    const buf = Buffer.alloc(Math.min(st.size, MAX_IMAGE_BYTES) + 1);
+    let filled = 0;
+    while (filled < buf.length) {
+      const { bytesRead } = await fh.read(buf, filled, buf.length - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    if (filled > MAX_IMAGE_BYTES) {
+      throw new Error(`image_path is larger than ${MB(MAX_IMAGE_BYTES)}. Nothing was sent.`);
+    }
+    const data = buf.subarray(0, filled);
+    if (!sniffImageType(data)) {
+      throw new Error(
+        `image_path ${JSON.stringify(path)} is not a JPEG, PNG, WebP or GIF image (checked by its contents, not its name). Nothing was sent.`,
+      );
+    }
+    return data;
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Resolve a receipt image argument into the payload the API expects.
+ * Exactly one of image_path (read from local disk after the checks in
+ * readImageFile, then base64-encoded) or image_url (a public URL the API
+ * fetches) must be provided.
  */
 export async function resolveImage(args: {
   image_path?: string;
@@ -87,7 +170,7 @@ export async function resolveImage(args: {
     throw new Error("Provide exactly one of image_path (local file) or image_url (public URL).");
   }
   if (hasPath) {
-    const buf = await readFile(args.image_path as string);
+    const buf = await readImageFile(args.image_path as string);
     return { imageBase64: buf.toString("base64") };
   }
   return { imageUrl: args.image_url };
@@ -104,11 +187,11 @@ async function guarded(produce: () => Promise<CallResult>): Promise<CallToolResu
 
 export function registerTools(server: McpServer, client: XpensliClient): void {
   // Registered first deliberately: it is the only tool that needs no account,
-  // no setup and (within the daily free allowance) no payment, so it is the one
-  // an agent can actually try on first contact.
+  // no setup and (within the daily free calls) no wallet, so it is the one an
+  // agent can actually try on first contact.
   server.tool(
     "xpensli_categorize_receipt",
-    "Extract and categorize one receipt WITHOUT filing it — returns vendor, amount, date, and Schedule C category. Nothing is stored. Costs ~$0.04 USDC, and the first few calls per day are free. Needs no account and no setup, so this is the one to try first. Provide exactly one of image_path (a local file, read and uploaded for you) or image_url (a public URL).",
+    "Extract and categorize one receipt WITHOUT filing it — returns vendor, amount, date, and Schedule C category. Nothing is stored. The first few calls per day are free and need no wallet; after that it costs ~$0.04 USDC, settled on Base, from the configured wallet. Needs no account and no setup, so this is the one to try first. Provide exactly one of image_path (a local file, read and uploaded for you) or image_url (a public URL).",
     {
       image_path: z.string().optional().describe("Absolute path to a local receipt image (JPEG/PNG/WebP/GIF, ≤10MB)."),
       image_url: z.string().url().optional().describe("Public URL of a receipt image."),
@@ -122,22 +205,8 @@ export function registerTools(server: McpServer, client: XpensliClient): void {
   );
 
   server.tool(
-    "xpensli_provision_account",
-    "OPTIONAL — link this agent to an EXISTING xpensli user's account, so receipts file into that person's account rather than the wallet's own. Free. Returns an account_id and a setup_url the user must open to authorize Gmail. You do NOT need this to use the paid tools: with no account configured, the paying wallet is its own tenant and everything works immediately.",
-    {
-      user_email: z.string().email().describe("Email of the existing xpensli user to link to."),
-      agent_id: z.string().min(1).describe("A stable identifier for this agent, e.g. 'my-bookkeeper'."),
-      scopes: z.array(z.string()).optional().describe("Optional scopes, e.g. ['read','write']."),
-    },
-    (args) =>
-      guarded(() =>
-        client.provision({ userEmail: args.user_email, agentId: args.agent_id, scopes: args.scopes }),
-      ),
-  );
-
-  server.tool(
     "xpensli_process_receipt",
-    "Extract and FILE one receipt, keeping it on the books — returns vendor, amount, date, and Schedule C category. Costs ~$0.05 USDC, settled on Base. Files into the linked user's account when one is configured, otherwise into the paying wallet's own account. Provide exactly one of image_path (a local file, read and uploaded for you) or image_url (a public URL). A receipt that looks like a duplicate of one already on file is returned as NEEDS_REVIEW rather than auto-filed. Use xpensli_categorize_receipt instead if you only want the data and do not want it stored.",
+    "Extract and FILE one receipt, keeping it on the books — returns vendor, amount, date, and Schedule C category. Costs ~$0.05 USDC, settled on Base. Files into the paying wallet's own xpensli account (created on first use). Provide exactly one of image_path (a local file, read and uploaded for you) or image_url (a public URL). A receipt that looks like a duplicate of one already on file is returned as NEEDS_REVIEW rather than auto-filed. Use xpensli_categorize_receipt instead if you only want the data and do not want it stored.",
     {
       image_path: z.string().optional().describe("Absolute path to a local receipt image (JPEG/PNG/WebP/GIF, ≤10MB)."),
       image_url: z.string().url().optional().describe("Public URL of a receipt image."),

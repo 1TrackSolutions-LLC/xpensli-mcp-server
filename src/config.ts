@@ -10,11 +10,11 @@
 export interface XpensliConfig {
   /** Agent API origin, e.g. https://xpensli.app (no trailing slash). */
   baseUrl: string;
-  /** Provisioned agent account id (acc_…). Null until the user provisions one. */
+  /** Optional account id (acc_…), undocumented. Null = the wallet is its own account. */
   accountId: string | null;
   /** x402 settlement network: 'base' (mainnet) or 'base-sepolia' (testnet). */
   network: string;
-  /** 0x-prefixed paying wallet key. Null disables paid tools (provision still works). */
+  /** 0x-prefixed paying wallet key. Null disables paid tools; categorize's free calls still work. */
   privateKey: string | null;
   /** Hard per-call ceiling in USDC — the x402 client refuses to overpay. */
   maxUsdcPerCall: number;
